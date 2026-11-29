@@ -1,0 +1,28 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+
+# Logs
+*.log
+
+# pytest
+.pytest_cache/
+
+# Large model weights: hosted as release assets and downloaded at runtime
+# (see aac_app.predictions.model_store), never committed.
+*.pt
