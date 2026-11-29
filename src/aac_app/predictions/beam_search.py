@@ -3,7 +3,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -409,21 +409,23 @@ def create_beam_searcher(
     device: str = None,
     alpha: float = 0.0,
     seq_len: int = 128,
-    model_name: str = "model.pt",
+    model_name: Optional[str] = None,
 ):
     """
     Create a beam searcher with real model and tokenizer.
 
     Args:
-        model_dir: Directory containing model.pt and spm_pl.model. If None, uses predictions directory.
+        model_dir: Directory containing model.pt and spm_pl.model. If None, files are
+                   resolved (and downloaded if needed) via the model store.
         beam_width: Maximum number of partial words to keep in beam
         max_word_length: Maximum number of tokens per word
-        device: Device to run model on ('cpu' or 'cuda'). If None, auto-detect.
+        device: Device to run model on ('cpu' or 'cuda'). If None, defaults to CPU.
+        model_name: Model filename. If None, uses the APP_MODEL_NAME env var.
 
     Returns:
         WordPredictionBeamSearch instance
     """
-    from src.model_loader import load_model_and_tokenizer
+    from aac_app.predictions.model_loader import load_model_and_tokenizer
 
     model, tokenizer = load_model_and_tokenizer(
         model_dir=model_dir, device=device, seq_len=seq_len, model_name=model_name
