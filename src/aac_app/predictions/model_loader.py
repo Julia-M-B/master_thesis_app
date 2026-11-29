@@ -3,23 +3,17 @@ Model loader and tokenizer wrapper for LSTM language model.
 """
 
 import os
-from pathlib import Path
-from typing import List
+from typing import Any, List, Optional
 
 import sentencepiece as spm
 import torch
 import torch.nn as nn
 
-from aac_app.logging_config import get_module_logger
-from aac_app.predictions.model_store import resolve_model_file
-from aac_app.settings import DEFAULT_PREDICTION_MODEL_NAME
-
-logger = get_module_logger(file_name="predictions", logger_name=__name__)
-MODEL_NAME_ENV_VAR = "APP_MODEL_NAME"
-
 
 class LSTMLanguageModel(nn.Module):
-    """LSTM Language Model architecture."""
+    """
+    LSTM Language Model architecture.
+    """
 
     def __init__(
         self,
@@ -58,22 +52,20 @@ class LSTMLanguageModel(nn.Module):
 
 class LSTMModelWrapper:
     """
-    Wrapper for LSTM model that provides predict() method for beam search.
+    Wrapper for LSTM model that provides predict()
+    method for use with the beam search.
     """
 
-    def __init__(self, model_path: str, device: str = None, seq_len: int = 256):
+    def __init__(self, model_path: str, device: str = None, seq_len: int = 128):
         """
         Initialize the model wrapper.
 
         Args:
             model_path: Path to model.pt file
-            device: Device to run model on ('cpu' or 'cuda'). If None, defaults to
-                    'cpu' (GPU auto-detection is intentionally disabled for now).
-            seq_len: Maximum context length; longer contexts are trimmed to the last seq_len tokens.
+            device: Device to run model on ('cpu' or 'cuda'). If None, auto-detect.
         """
         if device is None:
-            # GPU auto-detection deliberately disabled; re-enable with:
-            # device = "cuda" if torch.cuda.is_available() else "cpu"
+            # device = 'cuda' if torch.cuda.is_available() else 'cpu'
             device = "cpu"
         self.device = torch.device(device)
 
@@ -150,6 +142,33 @@ class LSTMModelWrapper:
             # Convert to list
             return probs.cpu().tolist()
 
+    def forward_batch(self, token_batch: List[List[int]], hidden: Optional[Any] = None):
+        """
+        Run the model on a batch of equally long token sequences, optionally
+        continuing from a cached hidden state (one state per sequence).
+
+        Returns
+            probs: np.ndarray (batch, vocab_size) -- next-token distribution
+                     after the last token of every sequence
+            new_hidden: LSTM hidden state (h_n, c_n), each (n_layers, batch, hidden_dim)
+        """
+        input_ids = torch.LongTensor(token_batch).to(self.device)
+        with torch.no_grad():
+            logits, new_hidden = self.model(input_ids, hidden)
+            probs = torch.softmax(logits[:, -1, :], dim=-1)
+        return probs.cpu().numpy(), new_hidden
+
+    @staticmethod
+    def select_hidden(hidden: Optional[Any], indices: List[int]) -> Optional[Any]:
+        """
+        Pick (and possibly repeat) the hidden states of the given batch rows.
+        """
+        if hidden is None:
+            return None
+        h, c = hidden
+        idx = torch.as_tensor(indices, dtype=torch.long, device=h.device)
+        return h.index_select(1, idx).contiguous(), c.index_select(1, idx).contiguous()
+
 
 class SentencePieceTokenizer:
     """
@@ -207,52 +226,32 @@ def load_model_and_tokenizer(
     model_dir: str = None,
     device: str = None,
     seq_len: int = 128,
-    model_name: str | None = None,
+    model_name: str = "model.pt",
 ):
     """
     Convenience function to load both model and tokenizer.
 
-    Files are located through `aac_app.predictions.model_store`, which checks the
-    bundled models directory and the per-user cache and downloads large weights on
-    first use. Pass `model_dir` to load from a specific directory instead.
-
     Args:
-        model_dir: Directory containing the model and spm_pl.model files. If None,
-                   files are resolved (and downloaded if needed) via the model store.
-        device: Device to run model on. If None, defaults to CPU.
-        model_name: Model filename. If None, uses the APP_MODEL_NAME env var
-                    and falls back to the config default.
+        model_dir: Directory containing model.pt and spm_pl.model.
+                  If None, uses predictions directory.
+        device: Device to run model on. If None, auto-detect.
 
     Returns:
         Tuple of (model_wrapper, tokenizer)
     """
-    if model_name is None:
-        model_name = os.getenv(MODEL_NAME_ENV_VAR, DEFAULT_PREDICTION_MODEL_NAME)
+    if model_dir is None:
+        # Get directory of this file
+        model_dir = os.path.dirname(os.path.abspath(__file__))
 
-    if model_dir is not None:
-        # Explicit directory: use it as-is, no download.
-        model_path = Path(model_dir) / model_name
-        tokenizer_path = Path(model_dir) / "spm_pl.model"
-        if not model_path.exists():
-            raise FileNotFoundError(f"Model file not found: {model_path}")
-        if not tokenizer_path.exists():
-            raise FileNotFoundError(f"Tokenizer file not found: {tokenizer_path}")
-    else:
-        # Resolve via the store: bundled -> cache -> download.
-        model_path = resolve_model_file(model_name)
-        tokenizer_path = resolve_model_file("spm_pl.model")
+    model_path = os.path.join(model_dir, model_name)
+    tokenizer_path = os.path.join(model_dir, "spm_pl.model")
 
-    model = LSTMModelWrapper(str(model_path), device=device, seq_len=seq_len)
-    tokenizer = SentencePieceTokenizer(str(tokenizer_path))
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+    if not os.path.exists(tokenizer_path):
+        raise FileNotFoundError(f"Tokenizer file not found: {tokenizer_path}")
+
+    model = LSTMModelWrapper(model_path, device=device, seq_len=seq_len)
+    tokenizer = SentencePieceTokenizer(tokenizer_path)
 
     return model, tokenizer
-
-
-def main():
-    model, tokenizer = load_model_and_tokenizer(device="cpu")
-    text2 = " tokenizer "
-    logger.debug("%s", tokenizer.encode_as_pieces(text2))
-
-
-if __name__ == "__main__":
-    main()

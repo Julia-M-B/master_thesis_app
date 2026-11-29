@@ -2,9 +2,8 @@
 
 The large LSTM weight files (`model.pt`, `fine_tuned_model.pt`, ~39 MB each) are
 **not** committed to git or shipped inside the pip package. They are hosted as
-release assets and downloaded on first use. The small files needed for every run -
-the tokenizer (`spm_pl.model`) and the fallback unigram list (`unigrams200k.csv`) -
-are bundled in the package.
+release assets and downloaded on first use. The small tokenizer file needed for
+every run (`spm_pl.model`) is bundled in the package.
 
 ## How a model file is located
 

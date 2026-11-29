@@ -3,8 +3,8 @@ Locating and, when needed, downloading prediction model files.
 
 Large model weights (`*.pt`) are not shipped inside the package: they would bloat
 the wheel and the git history. Instead they are hosted as release assets and fetched
-on first use into a per-user cache directory. Small files needed for every run - the
-tokenizer and the fallback unigram list - are bundled in the package.
+on first use into a per-user cache directory. The small tokenizer file needed for
+every run is bundled in the package.
 
 A file is resolved in this order (first hit wins):
 

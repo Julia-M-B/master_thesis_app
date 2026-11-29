@@ -3,19 +3,16 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Dict, List, Tuple, Union
 
-from aac_app.logging_config import get_module_logger
+import numpy as np
 
 CLEAN_REGEX = re.compile(r"[^a-ząćęłńóśźż0-9\s]")
 MULTIPLE_WHITESPACE = re.compile(r"[ \t\n]+")
 
-logger = get_module_logger(file_name="predictions", logger_name=__name__)
 
-
-@dataclass(
-    order=True
-)  # order=True automatically creates dunder methods allowing two BeamItem objects to be compared
+# order=True: automatically create dunder methods that enable comparing two BeamItem objects
+@dataclass(order=True)
 class BeamItem:
     """Represents a partial word being explored in the beam.
 
@@ -25,14 +22,15 @@ class BeamItem:
         text: Human-readable text of the partial word
     """
 
-    # probability: [0, 1] -> its logarithm: [-inf (token with prob. 0), 0 (token with prob. 1)]
-    # if we now turn it into a negative number, tokens with the lowest probability of appearing
-    # will have the highest value - which is ideal when using a min-heap (the default heapq implementation)
-    # because the smallest elements are at the beginning and the largest at the end
-    neg_log_prob_normalised: float
+    # ln([0, 1]) = [-inf (token with 0 probability), 0 (token with probability = 1)]
+    # since heapq is implemented as min-heap (smallest numbers are at the beginning
+    # there is the need to revert the order set by ln(x), which can be achieved
+    # by multiplying the value by -1: after multiplying by -1
+    # tokens with the lowest probability will have the highest values
+    neg_log_prob_normalised: float  # only this will be compared
     neg_log_prob: float = field(compare=False)
-    tokens: List[int] = field(compare=False)  # we do not want to compare this
-    text: str = field(compare=False)  # we do not want to compare this either
+    tokens: List[int] = field(compare=False)
+    text: str = field(compare=False)
 
 
 @dataclass(order=True)
@@ -46,10 +44,6 @@ class CompletedWord:
         probability: Actual probability (exp of negative neg_log_prob)
     """
 
-    # probability: [0, 1] -> its logarithm: [-inf (token with prob. 0), 0 (token with prob. 1)]
-    # if we now turn it into a negative number, tokens with the lowest probability of appearing
-    # will have the highest value - which is ideal when using a min-heap (the default heapq implementation)
-    # because the smallest elements are at the beginning and the largest at the end
     neg_log_prob_normalised: float
     tokens: List[int] = field(compare=False)
     text: str = field(compare=False)
@@ -57,7 +51,9 @@ class CompletedWord:
 
 
 class WordPredictionBeamSearch:
-    """Efficient beam search for finding top-K most probable next words."""
+    """
+    Beam search algorithm for finding top-k most probable next words.
+    """
 
     def __init__(
         self,
@@ -79,11 +75,41 @@ class WordPredictionBeamSearch:
         self.beam_width = beam_width
         self.max_word_length = max_word_length
         self.inference_count = 0
-        self.start_new_word_char: str = "▁"
+        self.start_new_word_char: str = (
+            "▁"  # native SentencePiece marker of new word's start
+        )
         self.alpha = alpha
 
+        vocab_size = tokenizer.get_piece_size()
+        self._id_to_piece: List[str] = [
+            tokenizer.id_to_piece(i) for i in range(vocab_size)
+        ]
+        self._vocab_size = vocab_size
+        self._id_to_text: List[str] = [tokenizer.decode([i]) for i in range(vocab_size)]
+        self._is_word_start = np.array(
+            [piece.startswith(self.start_new_word_char) for piece in self._id_to_piece],
+            dtype=bool,
+        )
+        self._is_letters_only = np.array(
+            [text.isalpha() for text in self._id_to_text], dtype=bool
+        )
+
+        # Tokens that continue the current word (letters, no word-start marker)
+        self._is_continuation = self._is_letters_only & ~self._is_word_start
+
+        # Tokens that can start a word
+        is_lone_marker = np.array(
+            [piece == self.start_new_word_char for piece in self._id_to_piece],
+            dtype=bool,
+        )
+        self._first_token_mask = self._is_word_start & (
+            self._is_letters_only | is_lone_marker
+        )
+
     def starts_new_word(self, token_id: int) -> bool:
-        """Check if a token starts a new word (piece starts with '▁' marker)."""
+        """
+        Check if a token starts a new word (piece starts with '▁' marker).
+        """
         token_piece = self.tokenizer.id_to_piece(token_id)
         return token_piece.startswith(self.start_new_word_char)
 
@@ -95,14 +121,14 @@ class WordPredictionBeamSearch:
         self, context_text: str, k: int = 5
     ) -> List[Tuple[str, float, int]]:
         """
-        Find top-K most probable next complete words.
+        Find top-k most probable next complete words.
 
         Args:
             context_text: Input text to predict next word from
             k: Number of top words to return
 
         Returns:
-            List of (word_text, probability, num_inferences) tuples
+            List of (word_text, probability, num_tokens) tuples
         """
         # Reset inference counter
         self.inference_count = 0
@@ -112,201 +138,170 @@ class WordPredictionBeamSearch:
         context_text, unfinished_word = self._extract_unfinished_word(context_text)
         context_tokens = self.tokenizer.encode(context_text)
 
+        # The LSTM state is cached, so the context window is fixed for the whole search
+        model_seq_len = getattr(self.model, "seq_len", None)
+        if model_seq_len:
+            context_tokens = context_tokens[
+                -max(1, model_seq_len - self.max_word_length) :
+            ]
+
+        if context_tokens:
+            probs, hidden = self.model.forward_batch([context_tokens])
+        else:
+            probs = np.full((1, self._vocab_size), 1.0 / self._vocab_size)
+            hidden = None
+        self.inference_count += 1
+
         beam = [
             BeamItem(neg_log_prob_normalised=0.0, neg_log_prob=0.0, tokens=[], text="")
         ]
-        completed_words = []
-        completed_words_texts = []
+        # word text -> best-scoring hypothesis that produced it
+        completed_words: Dict[str, CompletedWord] = {}
+        matching_masks: Dict[Tuple[str, bool], Union[np.ndarray, None]] = {}
 
-        # Track explored prefixes to avoid cycles (only mark as explored after processing)
-        explored_prefixes: set[Tuple[int, ...]] = set()
+        for step in range(self.max_word_length + 1):
+            if not beam:
+                break
 
-        logger.debug("Starting beam search for: '%s'", context_text)
-        logger.debug(
-            "Beam width: %s, Max word length: %s", self.beam_width, self.max_word_length
-        )
+            # new hypothesis, index of its parent in the current beam
+            candidates: List[Tuple[BeamItem, int]] = []
 
-        iteration = 0
-        max_iterations = (
-            k * self.beam_width * 10
-        )  # Safety limit to prevent infinite loops
+            for i, current in enumerate(beam):
+                token_probs = probs[i]
 
-        # if unfinished word, get only matching tokens, that starts new word
-        if unfinished_word:
-            # Pop the most promising partial word (lowest neg_log_prob = highest prob)
-            current = heapq.heappop(beam)
-            current_log_prob_normalised = -current.neg_log_prob_normalised
-
-            logger.debug(
-                "Exploring prefix: '%s' (tokens: %s)", current.text, current.tokens
-            )
-            logger.debug(
-                "  Cumulative log prob: %.4f (prob: %.6f)",
-                current_log_prob_normalised,
-                math.exp(current_log_prob_normalised),
-            )
-
-            # Mark this prefix as explored (we're about to process it)
-            explored_prefixes.add(tuple(current.tokens))
-
-            # Run model inference
-            token_probs = self.model.predict(context_tokens + current.tokens)
-            self.inference_count += 1
-
-            top_next_tokens = self._get_top_matching_tokens(
-                token_probs,
-                self.beam_width,
-                current.text,
-                unfinished_word,
-                beam_init=True,
-            )
-
-            # Expand beam with each possible next token
-            for token_id, token_prob in top_next_tokens:
-                new_item = self._create_new_beam_prefix(current, token_id, token_prob)
-                if tuple(new_item.tokens) not in explored_prefixes:
-                    heapq.heappush(beam, new_item)
-                    logger.debug(
-                        "    + '%s' → Continue: '%s' (prob: %.6f)",
-                        self.tokenizer.id_to_piece(token_id),
-                        new_item.text,
-                        math.exp(-new_item.neg_log_prob_normalised),
-                    )
-
-            # Prune beam to width (keep only top beam_width items)
-            beam = heapq.nsmallest(self.beam_width, beam)
-            logger.debug("  Beam pruned to %s items", self.beam_width)
-
-        # Continue until we have k completed words or beam is exhausted
-        while beam and len(completed_words) < (k * 2) and iteration < max_iterations:
-            iteration += 1
-            logger.debug("=== Iteration %s ===", iteration)
-            logger.debug(
-                "Beam size: %s, Completed words: %s", len(beam), len(completed_words)
-            )
-
-            # Pop the most promising partial word (lowest neg_log_prob = highest prob)
-            current = heapq.heappop(beam)
-            current_log_prob_normalised = -current.neg_log_prob_normalised
-
-            logger.debug(
-                "Exploring prefix: '%s' (tokens: %s)", current.text, current.tokens
-            )
-            logger.debug(
-                "  Cumulative log prob: %.4f (prob: %.6f)",
-                current_log_prob_normalised,
-                math.exp(current_log_prob_normalised),
-            )
-
-            # Prune: Skip if prefix is too long (unlikely to be a real word)
-            if len(current.tokens) > self.max_word_length:
-                logger.debug("  → Pruned (exceeds max length %s)", self.max_word_length)
-                continue
-
-            if tuple(current.tokens) in explored_prefixes:
-                logger.debug("  → Skipping (already explored)")
-                continue
-
-            # Mark this prefix as explored (we're about to process it)
-            explored_prefixes.add(tuple(current.tokens))
-
-            # Run model inference
-            token_probs = self.model.predict(context_tokens + current.tokens)
-            self.inference_count += 1
-
-            # Get top beam_width tokens
-            if unfinished_word:
-                top_next_tokens = self._get_top_matching_tokens(
-                    token_probs,
-                    self.beam_width,
-                    current.text,
-                    unfinished_word,
-                    beam_init=False,
-                )
-            else:
-                top_next_tokens = self._get_top_tokens(token_probs, self.beam_width)
-
-            logger.debug("  → Inference #%s", self.inference_count)
-
-            logger.debug("  Exploring %s next tokens:", len(top_next_tokens))
-
-            # Expand beam with each possible next token
-            for token_id, token_prob in top_next_tokens:
-                if not self.contains_letters_only(token_id):
-                    continue
-
-                if self.starts_new_word(token_id):
-                    # If we have a partial word to complete, complete it first
-                    if (
-                        current.text.strip()
-                    ):  # Only complete if we have a non-empty prefix
-                        completed_word = self._create_complete_word(current)
-                        if completed_word:
-                            if completed_word.text not in completed_words_texts:
-                                heapq.heappush(completed_words, completed_word)
-                                completed_words_texts.append(completed_word.text)
-                                logger.debug(
-                                    "    ✓ '%s' → COMPLETE WORD: '%s' (prob: %.6f)",
-                                    self.tokenizer.id_to_piece(token_id),
-                                    completed_word.text,
-                                    completed_word.probability,
-                                )
-
-                    # no prefixes were made yet; we have to create first prefixes
-                    else:
-                        new_item = self._create_new_beam_prefix(
-                            current, token_id, token_prob
-                        )
-                        if tuple(new_item.tokens) not in explored_prefixes:
-                            heapq.heappush(beam, new_item)
-                            logger.debug(
-                                "    + '%s' → Continue: '%s' (prob: %.6f)",
-                                self.tokenizer.id_to_piece(token_id),
-                                new_item.text,
-                                math.exp(-new_item.neg_log_prob_normalised),
-                            )
-
+                if step == 0:
+                    # the first token has to start a new word, otherwise the
+                    # model tends to continue the last word of the context
+                    allowed = self._first_token_mask
                 else:
-                    # Word continues, add to beam
-                    new_item = self._create_new_beam_prefix(
-                        current, token_id, token_prob
+                    # The word may end here: its probability is the probability of its
+                    # tokens times the probability that the next token does NOT
+                    # continue it (a word-start token, punctuation, digits, ...).
+                    if current.text and (
+                        not unfinished_word or current.text.startswith(unfinished_word)
+                    ):
+                        p_end = 1.0 - float(token_probs[self._is_continuation].sum())
+                        self._add_completed_word(
+                            completed_words, current, max(p_end, 1e-12)
+                        )
+                    allowed = self._is_continuation
+
+                if step == self.max_word_length:
+                    continue  # words cannot be longer than max_word_length tokens
+
+                # Only tokens consistent with the unfinished word (if any)
+                if unfinished_word:
+                    matching = self._matching_mask(
+                        current.text, unfinished_word, step == 0, matching_masks
                     )
-                    if tuple(new_item.tokens) not in explored_prefixes:
-                        heapq.heappush(beam, new_item)
-                        logger.debug(
-                            "    + '%s' → Continue: '%s' (prob: %.6f)",
-                            self.tokenizer.id_to_piece(token_id),
-                            new_item.text,
-                            math.exp(-new_item.neg_log_prob_normalised),
-                        )
-                    else:
-                        logger.debug(
-                            "    - '%s' → Skipped (already in beam or explored)",
-                            self.tokenizer.id_to_piece(token_id),
-                        )
+                    if matching is not None:
+                        allowed = allowed & matching
 
-            # Prune beam to width (keep only top beam_width items)
-            beam = heapq.nsmallest(self.beam_width, beam)
-            logger.debug("  Beam pruned to %s items", self.beam_width)
+                for token_id in self._top_k_indices(
+                    token_probs, self.beam_width, allowed
+                ):
+                    candidates.append(
+                        (
+                            self._create_new_beam_prefix(
+                                current, int(token_id), float(token_probs[token_id])
+                            ),
+                            i,
+                        )
+                    )
 
-        if iteration >= max_iterations:
-            logger.debug(
-                "Search stopped: reached maximum iterations (%s)", max_iterations
+            # Prune: keep only the beam_width best extensions of this step
+            candidates = heapq.nsmallest(
+                self.beam_width, candidates, key=lambda c: c[0]
             )
-        else:
-            logger.debug("Search complete!")
-        logger.debug("Total iterations: %s", iteration)
-        logger.debug("Total inferences: %s", self.inference_count)
-        logger.debug("Completed words found: %s", len(completed_words))
+
+            if len(completed_words) >= k:
+                kth_score = heapq.nsmallest(k, completed_words.values())[
+                    -1
+                ].neg_log_prob_normalised
+                bound_divisor = self.max_word_length**self.alpha
+                candidates = [
+                    c
+                    for c in candidates
+                    if c[0].neg_log_prob / bound_divisor < kth_score
+                ]
+            beam = [item for item, _ in candidates]
+
+            # Advance the LSTM by one token for every surviving hypothesis (one batched call)
+            if beam and step < self.max_word_length:
+                parents = [parent for _, parent in candidates]
+                probs, hidden = self.model.forward_batch(
+                    [[item.tokens[-1]] for item in beam],
+                    self.model.select_hidden(hidden, parents),
+                )
+                self.inference_count += 1
 
         # Return top k completed words
-        top_words = heapq.nsmallest(k, completed_words)
+        top_words = heapq.nsmallest(k, completed_words.values())
 
         results = [
             (word.text, word.probability, len(word.tokens)) for word in top_words
         ]
 
         return results
+
+    @staticmethod
+    def _top_k_indices(
+        probs: np.ndarray, k: int, mask: Union[np.ndarray, None] = None
+    ) -> np.ndarray:
+        """
+        Token ids of the k most probable tokens (optionally only where mask is True),
+        sorted by probability descending; ties keep the lower token id first.
+        """
+        ids = np.flatnonzero(mask) if mask is not None else None
+        p = probs[ids] if ids is not None else probs
+        if len(p) > k:
+            kth_value = np.partition(p, len(p) - k)[len(p) - k]
+            selected = np.flatnonzero(
+                p >= kth_value
+            )  # includes every tie of the k-th value
+        else:
+            selected = np.arange(len(p))
+        top = selected[np.argsort(-p[selected], kind="stable")][:k]
+        return ids[top] if ids is not None else top
+
+    def _matching_mask(
+        self,
+        current_prefix: str,
+        unfinished_word: str,
+        beam_init: bool,
+        cache: Dict[Tuple[str, bool], Union[np.ndarray, None]],
+    ) -> Union[np.ndarray, None]:
+        """
+        Boolean mask of tokens v such that current_prefix + piece(v) and the
+        unfinished word are prefix-compatible (same rule as _get_top_matching_tokens).
+        None means that every token is allowed.
+        """
+        key = (current_prefix, beam_init)
+        if key in cache:
+            return cache[key]
+
+        unfinished_word = unfinished_word.strip()
+        if beam_init and not unfinished_word.startswith(self.start_new_word_char):
+            unfinished_word = self.start_new_word_char + unfinished_word
+
+        if current_prefix.startswith(unfinished_word):
+            mask = (
+                None  # the unfinished word is already covered: any token is consistent
+            )
+        elif not unfinished_word.startswith(current_prefix):
+            mask = np.zeros(self._vocab_size, dtype=bool)  # prefix already diverged
+        else:
+            rest = unfinished_word[len(current_prefix) :]
+            mask = np.fromiter(
+                (
+                    piece.startswith(rest) or rest.startswith(piece)
+                    for piece in self._id_to_piece
+                ),
+                dtype=bool,
+                count=self._vocab_size,
+            )
+        cache[key] = mask
+        return mask
 
     def _get_top_matching_tokens(
         self,
@@ -317,30 +312,32 @@ class WordPredictionBeamSearch:
         beam_init: bool = False,
     ) -> List[Tuple[int, float]]:
         unfinished_word = unfinished_word.strip()
+
         if beam_init and not unfinished_word.startswith(self.start_new_word_char):
             unfinished_word = self.start_new_word_char + unfinished_word
 
-        # Walk ids and pieces together: building a {piece: prob} dict for the whole
-        # vocabulary on every call allocated a dict per beam step and forced a
-        # reverse piece->id lookup, even though the id is right here.
-        candidates = (
-            (token_id, prob)
-            for (token_id, piece), prob in zip(
-                self.tokenizer.id2piece.items(), token_probs
-            )
-            if (current_prefix + piece).startswith(unfinished_word)
-            or unfinished_word.startswith(current_prefix + piece)
-        )
+        candidates = []
 
-        # nlargest keeps only k items instead of sorting the whole vocabulary.
-        return heapq.nlargest(k, candidates, key=lambda pair: pair[1])
+        for token_id, prob in enumerate(token_probs):
+            piece = self._id_to_piece[token_id]
+
+            new_prefix = current_prefix + piece
+            if new_prefix.startswith(unfinished_word) or unfinished_word.startswith(
+                new_prefix
+            ):
+                candidates.append((token_id, prob))
+
+        top_k = sorted(candidates, key=lambda x: x[1], reverse=True)[:k]
+        return top_k
 
     @staticmethod
     def _get_top_tokens(token_probs: List[float], k: int) -> List[Tuple[int, float]]:
         """Get top-k tokens by probability."""
-        # nlargest is O(n log k); sorting the full vocabulary to then discard all
-        # but k entries was the most expensive step of each beam iteration.
-        return heapq.nlargest(k, enumerate(token_probs), key=lambda pair: pair[1])
+        # Create list of (token_id, probability)
+        token_prob_pairs = [(i, prob) for i, prob in enumerate(token_probs)]
+        # Sort by probability (descending) and take top k
+        top_k = sorted(token_prob_pairs, key=lambda x: x[1], reverse=True)[:k]
+        return top_k
 
     def get_word_probability(self, context_text: str, next_word: str):
         context_text = context_text.strip()
@@ -351,7 +348,7 @@ class WordPredictionBeamSearch:
         for i in range(len(word_tokens)):
             tokens_probs = self.model.predict(context_tokens + word_tokens[:i])
             prob = tokens_probs[word_tokens[i]]
-            log_prob += math.log(prob)
+            log_prob += np.log(prob)
         return math.exp(log_prob / (len(word_tokens) ** self.alpha))
 
     @staticmethod
@@ -370,26 +367,31 @@ class WordPredictionBeamSearch:
         words = context_text.split()
         return " ".join(words[:-1]), words[-1]
 
-    @staticmethod
-    def _create_complete_word(current_prefix: BeamItem) -> CompletedWord | None:
-        word_text = current_prefix.text.strip()
-        if word_text:
-            word_neg_log_prob_normalised = current_prefix.neg_log_prob_normalised
-            word_tokens = current_prefix.tokens
-            word_probability = math.exp(-current_prefix.neg_log_prob_normalised)
-            return CompletedWord(
-                neg_log_prob_normalised=word_neg_log_prob_normalised,
-                tokens=word_tokens,
-                text=word_text,
-                probability=word_probability,
-            )
-        return None
+    def _add_completed_word(
+        self,
+        completed_words: Dict[str, "CompletedWord"],
+        current: BeamItem,
+        p_end: float,
+    ) -> None:
+        """Store the word formed by `current` if it beats the same word found via other tokens."""
+        score = (current.neg_log_prob - math.log(p_end)) / (
+            len(current.tokens) ** self.alpha
+        )
+        word = CompletedWord(
+            neg_log_prob_normalised=score,
+            tokens=current.tokens,
+            text=current.text,
+            probability=math.exp(-score),
+        )
+        best = completed_words.get(word.text)
+        if best is None or word < best:
+            completed_words[word.text] = word
 
     def _create_new_beam_prefix(
         self, current_prefix: BeamItem, token_id: int, token_prob: float
     ) -> BeamItem | None:
         new_tokens = current_prefix.tokens + [token_id]
-        new_text = current_prefix.text + self.tokenizer.decode([token_id])
+        new_text = current_prefix.text + self._id_to_text[token_id]
         new_log_prob = current_prefix.neg_log_prob - math.log(token_prob)
         new_log_prob_normalised = new_log_prob / (len(new_tokens) ** self.alpha)
         return BeamItem(
@@ -405,8 +407,9 @@ def create_beam_searcher(
     beam_width: int = 30,
     max_word_length: int = 5,
     device: str = None,
-    alpha: float = 0.2,
-    seq_len: int = 256,
+    alpha: float = 0.0,
+    seq_len: int = 128,
+    model_name: str = "model.pt",
 ):
     """
     Create a beam searcher with real model and tokenizer.
@@ -420,10 +423,10 @@ def create_beam_searcher(
     Returns:
         WordPredictionBeamSearch instance
     """
-    from aac_app.predictions.model_loader import load_model_and_tokenizer
+    from src.model_loader import load_model_and_tokenizer
 
     model, tokenizer = load_model_and_tokenizer(
-        model_dir=model_dir, device=device, seq_len=seq_len
+        model_dir=model_dir, device=device, seq_len=seq_len, model_name=model_name
     )
 
     return WordPredictionBeamSearch(
@@ -433,24 +436,3 @@ def create_beam_searcher(
         max_word_length=max_word_length,
         alpha=alpha,
     )
-
-
-if __name__ == "__main__":
-
-    logger.debug("Loading real LSTM model and tokenizer...")
-    searcher = create_beam_searcher(model_dir="../", beam_width=50, max_word_length=10)
-    logger.debug("Model loaded successfully!")
-
-    # Find top 5 most probable next words
-    context = "chciałabym powiedzieć, że choć przedstawienie było wielce interesujące, to nie było na "
-    top_words = searcher.get_top_k_words(context, k=5)
-
-    logger.debug("%s", "=" * 50)
-    logger.debug("TOP 5 PREDICTED NEXT WORDS after '%s':", context)
-    logger.debug("%s", "=" * 50)
-    for i, (word, prob, num_tokens) in enumerate(top_words, 1):
-        logger.debug(
-            "%s. '%s' - probability: %.6f (%s tokens)", i, word, prob, num_tokens
-        )
-
-    logger.debug("Total model inferences: %s", searcher.inference_count)
