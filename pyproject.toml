@@ -36,16 +36,21 @@ include = ["aac_app*"]
 
 [tool.setuptools.package-data]
 # resources/**/* recurses into icons/ and keyboards_layout/, so no need to list
-# each extension. models/ is listed by extension ON PURPOSE: only the small files
-# (tokenizer, unigram list) are bundled - the large *.pt weights are downloaded at
-# runtime (see aac_app.predictions.model_store), so they must NOT be globbed in.
+# each extension. models/ is listed by extension ON PURPOSE: only the small
+# tokenizer is bundled - the large *.pt weights are downloaded at runtime
+# (see aac_app.predictions.model_store), so they must NOT be globbed in.
 aac_app = [
     "resources/**/*",
     "models/*.model",
-    "models/*.csv",
 ]
 
 [tool.isort]
 # Keep isort compatible with black so the two formatters don't fight
 # (black uses an 88-char line length; isort's default is 79).
 profile = "black"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "model: tests that need the downloaded .pt weights (skipped in CI)",
+]
